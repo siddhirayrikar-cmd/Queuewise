@@ -34,7 +34,7 @@ export const OfficeDetailPage: React.FC = () => {
     void fetchDetail();
   }, [fetchDetail]);
 
-  useQueuePolling(fetchDetail, 15000, true);
+  useQueuePolling(fetchDetail, 15000, true, id);
 
   if (loading) {
     return (
@@ -58,7 +58,10 @@ export const OfficeDetailPage: React.FC = () => {
   const { office, departments, recommendedTimes, recentObservations } = data;
   const activeDept = departments.find((d) => d._id === activeDeptId) || departments[0];
   const allServices = departments.flatMap((d) => d.services);
-  const maxHourlyWait = Math.max(...recommendedTimes.hourlyProfile.map((h) => h.avgWait), 1);
+  const maxHourlyWait = Math.max(
+    ...recommendedTimes.hourlyProfile.map((h) => h.avgWait ?? 0),
+    1
+  );
 
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6 space-y-5">
@@ -245,7 +248,21 @@ export const OfficeDetailPage: React.FC = () => {
               Average wait times by hour of day
             </p>
             <div className="mt-4 space-y-2.5">
+              {recommendedTimes.hasEnoughData === false && (
+                <div className="text-xs text-slate-500 bg-slate-50 border border-slate-200 rounded-md px-3 py-2">
+                  Not enough historical data yet to recommend peak/quiet hours.
+                </div>
+              )}
               {recommendedTimes.hourlyProfile.map((slot) => {
+                if (slot.avgWait === null) {
+                  return (
+                    <div key={slot.hour} className="flex items-center gap-2 text-xs text-slate-400">
+                      <span className="w-16 font-medium tabular-nums">{slot.label}</span>
+                      <div className="flex-1 bg-slate-100 rounded-sm h-2.5" />
+                      <span className="w-16 text-right tabular-nums">No data</span>
+                    </div>
+                  );
+                }
                 const widthPct = Math.max(8, Math.round((slot.avgWait / maxHourlyWait) * 100));
                 const isBest = slot.hour === recommendedTimes.bestHour;
                 return (
@@ -267,7 +284,7 @@ export const OfficeDetailPage: React.FC = () => {
                         style={{ width: `${widthPct}%` }}
                       />
                     </div>
-                    <span className="w-10 text-right font-medium text-slate-700 tabular-nums">
+                    <span className="w-16 text-right font-medium text-slate-700 tabular-nums">
                       ~{slot.avgWait}m
                     </span>
                   </div>

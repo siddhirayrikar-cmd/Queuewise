@@ -1,3 +1,5 @@
+const mongoose = require('mongoose');
+const { z } = require('zod');
 const Organization = require('../models/Organization');
 const Office = require('../models/Office');
 const Department = require('../models/Department');
@@ -8,11 +10,26 @@ const QueueUpdate = require('../models/QueueUpdate');
 const VisitorObservation = require('../models/VisitorObservation');
 const Feedback = require('../models/Feedback');
 const { asyncHandler } = require('../middleware/errorHandler');
+const { canAccessOffice } = require('../middleware/auth');
+const { safeSearchRegex } = require('../utils/regex');
+const { parseBody } = require('../utils/validation');
 const {
   calculateWaitEstimate,
   blendObservations,
   buildRecommendedVisitTimes,
 } = require('../services/estimationService');
+
+const createDepartmentSchema = z.object({
+  name: z.string({ required_error: 'Department name is required.' }).trim().min(1).max(120),
+  description: z.string().trim().max(500).optional(),
+});
+
+const createServiceSchema = z.object({
+  departmentId: z.string({ required_error: 'departmentId is required.' }).min(1),
+  name: z.string({ required_error: 'Service name is required.' }).trim().min(1).max(140),
+  description: z.string().trim().max(500).optional(),
+  avgServiceTimeMinutes: z.coerce.number().min(1).max(180).optional(),
+});
 
 const listOffices = asyncHandler(async (req, res) => {
   const { q, category, city, organizationId, includeInactive } = req.query;
@@ -20,18 +37,27 @@ const listOffices = asyncHandler(async (req, res) => {
   if (includeInactive !== 'true') {
     filter.isActive = true;
   }
-  if (category && category !== 'All') {
+  if (category && typeof category === 'string' && category !== 'All') {
     filter.category = category;
   }
-  if (city) {
-    filter.city = new RegExp(city.trim(), 'i');
+  if (city !== undefined) {
+    if (typeof city !== 'string') {
+      return res.status(400).json({ message: 'Invalid city query parameter.' });
+    }
+    const cityRegex = safeSearchRegex(city, 100);
+    if (cityRegex) filter.city = cityRegex;
   }
-  if (organizationId) {
+  if (organizationId && typeof organizationId === 'string') {
     filter.organizationId = organizationId;
   }
-  if (q && q.trim()) {
-    const regex = new RegExp(q.trim(), 'i');
-    filter.$or = [{ name: regex }, { address: regex }, { city: regex }, { category: regex }];
+  if (q !== undefined) {
+    if (typeof q !== 'string') {
+      return res.status(400).json({ message: 'Invalid search query parameter.' });
+    }
+    const regex = safeSearchRegex(q, 100);
+    if (regex) {
+      filter.$or = [{ name: regex }, { address: regex }, { city: regex }, { category: regex }];
+    }
   }
 
   const offices = await Office.find(filter)
@@ -104,6 +130,8 @@ const getOfficeDetail = asyncHandler(async (req, res) => {
     return res.status(404).json({ message: 'Office not found.' });
   }
 
+  const timezone = office.timezone || 'Asia/Kolkata';
+
   const [departments, services, counters, queues, observations, feedbacks, hourlyAgg] =
     await Promise.all([
       Department.find({ officeId: id, isActive: true }).sort({ name: 1 }).lean(),
@@ -113,15 +141,15 @@ const getOfficeDetail = asyncHandler(async (req, res) => {
       VisitorObservation.find({ officeId: id }).sort({ createdAt: -1 }).limit(15).lean(),
       Feedback.find({ officeId: id }).sort({ createdAt: -1 }).limit(10).lean(),
       QueueUpdate.aggregate([
-        { $match: { officeId: office._id } },
+        { $match: { officeId: office._id, type: { $ne: 'COUNTER_CHANGE' } } },
         {
           $project: {
-            hour: { $hour: '$createdAt' },
+            hour: { $hour: { date: '$createdAt', timezone } },
             avgEst: { $avg: ['$estimatedWaitMin', '$estimatedWaitMax'] },
           },
         },
-        { $group: { _id: '$hour', avgWait: { $avg: '$avgEst' } } },
-        { $project: { _id: 0, hour: '$_id', avgWait: 1 } },
+        { $group: { _id: '$hour', avgWait: { $avg: '$avgEst' }, sampleCount: { $sum: 1 } } },
+        { $project: { _id: 0, hour: '$_id', avgWait: 1, sampleCount: 1 } },
       ]),
     ]);
 
@@ -211,14 +239,13 @@ const createOffice = asyncHandler(async (req, res) => {
 
 const updateOffice = asyncHandler(async (req, res) => {
   const { id } = req.params;
+  if (!mongoose.Types.ObjectId.isValid(id)) {
+    return res.status(400).json({ message: 'Invalid office ID.' });
+  }
   const office = await Office.findById(id);
   if (!office) return res.status(404).json({ message: 'Office not found.' });
 
-  if (
-    req.user.role === 'ORGANIZATION_ADMIN' &&
-    req.user.organizationId &&
-    office.organizationId.toString() !== req.user.organizationId
-  ) {
+  if (!(await canAccessOffice(req.user, id))) {
     return res.status(403).json({ message: 'Forbidden: office belongs to another organization.' });
   }
 
@@ -232,14 +259,13 @@ const updateOffice = asyncHandler(async (req, res) => {
 
 const deleteOffice = asyncHandler(async (req, res) => {
   const { id } = req.params;
+  if (!mongoose.Types.ObjectId.isValid(id)) {
+    return res.status(400).json({ message: 'Invalid office ID.' });
+  }
   const office = await Office.findById(id);
   if (!office) return res.status(404).json({ message: 'Office not found.' });
 
-  if (
-    req.user.role === 'ORGANIZATION_ADMIN' &&
-    req.user.organizationId &&
-    office.organizationId.toString() !== req.user.organizationId
-  ) {
+  if (!(await canAccessOffice(req.user, id))) {
     return res.status(403).json({ message: 'Forbidden: cannot delete another organization office.' });
   }
 
@@ -257,31 +283,63 @@ const listDepartments = asyncHandler(async (req, res) => {
 
 const createDepartment = asyncHandler(async (req, res) => {
   const officeId = req.params.id || req.body.officeId;
-  const { name, description } = req.body;
-  if (!officeId || !name) {
-    return res.status(400).json({ message: 'officeId and department name are required.' });
+  if (!officeId || !mongoose.Types.ObjectId.isValid(officeId)) {
+    return res.status(400).json({ message: 'Valid officeId is required.' });
   }
+  const parsed = parseBody(createDepartmentSchema, req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ message: parsed.message, errors: parsed.errors });
+  }
+
+  const office = await Office.findById(officeId).select('_id organizationId').lean();
+  if (!office) {
+    return res.status(404).json({ message: 'Office not found.' });
+  }
+  if (!(await canAccessOffice(req.user, officeId))) {
+    return res.status(403).json({ message: 'Forbidden: cannot create department for another organization office.' });
+  }
+
   const department = await Department.create({
     officeId,
-    name: name.trim(),
-    description: description || '',
+    name: parsed.data.name,
+    description: parsed.data.description || '',
   });
   res.status(201).json({ department });
 });
 
 const createService = asyncHandler(async (req, res) => {
   const officeId = req.params.id || req.body.officeId;
-  const { departmentId, name, description, avgServiceTimeMinutes } = req.body;
-  if (!officeId || !departmentId || !name) {
-    return res.status(400).json({ message: 'officeId, departmentId, and name are required.' });
+  if (!officeId || !mongoose.Types.ObjectId.isValid(officeId)) {
+    return res.status(400).json({ message: 'Valid officeId is required.' });
+  }
+  const parsed = parseBody(createServiceSchema, req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ message: parsed.message, errors: parsed.errors });
+  }
+
+  const office = await Office.findById(officeId).select('_id organizationId').lean();
+  if (!office) {
+    return res.status(404).json({ message: 'Office not found.' });
+  }
+  if (!(await canAccessOffice(req.user, officeId))) {
+    return res.status(403).json({ message: 'Forbidden: cannot create service for another organization office.' });
+  }
+
+  const { departmentId, name, description, avgServiceTimeMinutes } = parsed.data;
+  if (!mongoose.Types.ObjectId.isValid(departmentId)) {
+    return res.status(400).json({ message: 'Valid departmentId is required.' });
+  }
+  const department = await Department.findOne({ _id: departmentId, officeId }).lean();
+  if (!department) {
+    return res.status(404).json({ message: 'Department not found in this office.' });
   }
 
   const service = await Service.create({
     officeId,
     departmentId,
-    name: name.trim(),
+    name,
     description: description || '',
-    avgServiceTimeMinutes: Number(avgServiceTimeMinutes) || 5,
+    avgServiceTimeMinutes: avgServiceTimeMinutes || 5,
   });
 
   const openCounters = await Counter.countDocuments({ departmentId, status: 'OPEN' });

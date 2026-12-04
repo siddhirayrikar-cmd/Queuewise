@@ -4,72 +4,54 @@ import { User } from '../types';
 
 interface AuthContextValue {
   user: User | null;
-  token: string | null;
   loading: boolean;
   login: (email: string, password: string) => Promise<User>;
   register: (name: string, email: string, password: string) => Promise<User>;
-  logout: () => void;
+  logout: () => Promise<void>;
 }
 
 const AuthContext = createContext<AuthContextValue | undefined>(undefined);
 
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [user, setUser] = useState<User | null>(() => {
-    const raw = localStorage.getItem('qw_user');
-    return raw ? (JSON.parse(raw) as User) : null;
-  });
-  const [token, setToken] = useState<string | null>(() => localStorage.getItem('qw_token'));
-  const [loading, setLoading] = useState<boolean>(Boolean(token));
+  const [user, setUser] = useState<User | null>(null);
+  const [loading, setLoading] = useState<boolean>(true);
 
   useEffect(() => {
-    if (!token) {
-      setLoading(false);
-      return;
-    }
     api
       .get('/auth/me')
       .then((res) => {
         setUser(res.data.user);
-        localStorage.setItem('qw_user', JSON.stringify(res.data.user));
       })
       .catch(() => {
         setUser(null);
-        setToken(null);
-        localStorage.removeItem('qw_token');
-        localStorage.removeItem('qw_user');
       })
       .finally(() => setLoading(false));
-  }, [token]);
+  }, []);
 
   const login = async (email: string, password: string): Promise<User> => {
     const res = await api.post('/auth/login', { email, password });
-    const { token: newToken, user: newUser } = res.data;
-    localStorage.setItem('qw_token', newToken);
-    localStorage.setItem('qw_user', JSON.stringify(newUser));
-    setToken(newToken);
+    const { user: newUser } = res.data;
     setUser(newUser);
     return newUser;
   };
 
   const register = async (name: string, email: string, password: string): Promise<User> => {
     const res = await api.post('/auth/register', { name, email, password });
-    const { token: newToken, user: newUser } = res.data;
-    localStorage.setItem('qw_token', newToken);
-    localStorage.setItem('qw_user', JSON.stringify(newUser));
-    setToken(newToken);
+    const { user: newUser } = res.data;
     setUser(newUser);
     return newUser;
   };
 
-  const logout = () => {
-    localStorage.removeItem('qw_token');
-    localStorage.removeItem('qw_user');
-    setToken(null);
-    setUser(null);
+  const logout = async () => {
+    try {
+      await api.post('/auth/logout');
+    } finally {
+      setUser(null);
+    }
   };
 
   return (
-    <AuthContext.Provider value={{ user, token, loading, login, register, logout }}>
+    <AuthContext.Provider value={{ user, loading, login, register, logout }}>
       {children}
     </AuthContext.Provider>
   );

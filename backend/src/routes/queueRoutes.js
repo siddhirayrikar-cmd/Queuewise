@@ -2,6 +2,7 @@ const express = require('express');
 const {
   getQueueByService,
   getQueuesByOffice,
+  streamOfficeQueues,
   updateQueue,
   addQueueUpdate,
   submitObservation,
@@ -14,6 +15,7 @@ const router = express.Router();
 
 router.get('/service/:serviceId', getQueueByService);
 router.get('/office/:officeId', getQueuesByOffice);
+router.get('/:officeId/stream', optionalAuth, streamOfficeQueues);
 
 router.put(
   '/:id',

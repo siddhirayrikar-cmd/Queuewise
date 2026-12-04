@@ -98,9 +98,17 @@ export interface OfficeFullResponse {
   office: OfficeSummaryItem;
   departments: DepartmentDetail[];
   recommendedTimes: {
+    hasEnoughData?: boolean;
     bestWindowLabel: string;
-    bestHour: number;
-    hourlyProfile: { hour: number; label: string; avgWait: number }[];
+    bestHour: number | null;
+    hourlyProfile: {
+      hour: number;
+      label: string;
+      avgWait: number | null;
+      sampleCount?: number;
+      confidence?: string;
+      source?: string;
+    }[];
   };
   recentObservations: Array<{
     _id: string;

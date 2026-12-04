@@ -1,7 +1,10 @@
 const Counter = require('../models/Counter');
 const Queue = require('../models/Queue');
+const QueueUpdate = require('../models/QueueUpdate');
 const { asyncHandler } = require('../middleware/errorHandler');
 const { canAccessOffice } = require('../middleware/auth');
+const { calculateWaitEstimate } = require('../services/estimationService');
+const queueEvents = require('../services/queueEvents');
 
 const listCounters = asyncHandler(async (req, res) => {
   const { officeId, departmentId } = req.query;
@@ -24,7 +27,7 @@ const createCounter = asyncHandler(async (req, res) => {
     return res.status(400).json({ message: 'officeId, departmentId, and name are required.' });
   }
 
-  if (!canAccessOffice(req.user, officeId)) {
+  if (!(await canAccessOffice(req.user, officeId))) {
     return res.status(403).json({ message: 'Forbidden: cannot manage counters for this office.' });
   }
 
@@ -54,7 +57,7 @@ const updateCounterStatus = asyncHandler(async (req, res) => {
     return res.status(404).json({ message: 'Counter not found.' });
   }
 
-  if (!canAccessOffice(req.user, counter.officeId)) {
+  if (!(await canAccessOffice(req.user, counter.officeId))) {
     return res.status(403).json({ message: 'Forbidden: you are not assigned to this office.' });
   }
 
@@ -66,6 +69,8 @@ const updateCounterStatus = asyncHandler(async (req, res) => {
     status: 'OPEN',
   });
 
+  const affectedQueues = await Queue.find({ departmentId: counter.departmentId }).lean();
+
   await Queue.updateMany(
     { departmentId: counter.departmentId },
     {
@@ -76,6 +81,45 @@ const updateCounterStatus = asyncHandler(async (req, res) => {
       },
     }
   );
+
+  // Insert COUNTER_CHANGE audit records for queues whose activeCounters changed
+  const auditDocs = affectedQueues
+    .filter((q) => q.activeCounters !== openCount)
+    .map((q) => {
+      const est = calculateWaitEstimate({
+        queueSize: q.currentSize,
+        activeCounters: openCount,
+        avgServiceTime: q.avgServiceTime,
+        isDelayed: q.isDelayed,
+        delayReason: q.delayReason,
+      });
+      return {
+        queueId: q._id,
+        serviceId: q.serviceId,
+        officeId: q.officeId,
+        departmentId: q.departmentId,
+        type: 'COUNTER_CHANGE',
+        previousSize: q.currentSize,
+        newSize: q.currentSize,
+        previousActiveCounters: q.activeCounters,
+        newActiveCounters: openCount,
+        avgServiceTime: q.avgServiceTime,
+        activeCounters: openCount,
+        estimatedWaitMin: est.minWaitMinutes,
+        estimatedWaitMax: est.maxWaitMinutes,
+        delayReason: q.delayReason || '',
+        updatedBy: req.user.id,
+      };
+    });
+
+  if (auditDocs.length > 0) {
+    await QueueUpdate.insertMany(auditDocs);
+    queueEvents.publishOfficeUpdate(counter.officeId, {
+      type: 'COUNTER_CHANGE',
+      departmentId: counter.departmentId.toString(),
+      openCountersInDepartment: openCount,
+    });
+  }
 
   res.json({ counter, openCountersInDepartment: openCount });
 });
