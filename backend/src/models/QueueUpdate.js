@@ -23,6 +23,12 @@ const queueUpdateSchema = new mongoose.Schema(
       ref: 'Department',
       required: true,
     },
+    type: {
+      type: String,
+      enum: ['QUEUE_UPDATE', 'COUNTER_CHANGE'],
+      default: 'QUEUE_UPDATE',
+      index: true,
+    },
     previousSize: {
       type: Number,
       required: true,
@@ -30,6 +36,14 @@ const queueUpdateSchema = new mongoose.Schema(
     newSize: {
       type: Number,
       required: true,
+    },
+    previousActiveCounters: {
+      type: Number,
+      default: null,
+    },
+    newActiveCounters: {
+      type: Number,
+      default: null,
     },
     avgServiceTime: {
       type: Number,

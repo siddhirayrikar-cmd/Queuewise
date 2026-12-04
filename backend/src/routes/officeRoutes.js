@@ -17,7 +17,7 @@ const { verifyToken, authorizeRoles } = require('../middleware/auth');
 const router = express.Router();
 
 // Super Admin organization management
-router.get('/organizations/all', verifyToken, authorizeRoles('SUPER_ADMIN', 'ORGANIZATION_ADMIN'), listOrganizations);
+router.get('/organizations/all', verifyToken, authorizeRoles('SUPER_ADMIN'), listOrganizations);
 router.post('/organizations', verifyToken, authorizeRoles('SUPER_ADMIN'), createOrganization);
 router.patch('/organizations/:orgId', verifyToken, authorizeRoles('SUPER_ADMIN'), updateOrganization);
 

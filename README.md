@@ -15,12 +15,22 @@ cd backend
 npm install
 npm run dev
 ```
-By default, `backend/.env` connects to `MONGO_URI=mongodb://127.0.0.1:27017/queuewise`. If local MongoDB is not running in development, the server automatically falls back to `mongodb-memory-server` and seeds sample data on boot.
+Configure `backend/.env` from `backend/.env.example`:
+- `JWT_SECRET` (required outside `NODE_ENV=test`)
+- `CORS_ORIGINS` (comma-separated allowed origins, e.g. `http://localhost:5173`)
+- `MONGO_URI` (e.g. `mongodb://127.0.0.1:27017/queuewise`)
+- `USE_MEMORY_DB=true` (explicit opt-in only for ephemeral in-memory MongoDB; otherwise connection retries with backoff and exits on failure)
 
 To seed an external or local MongoDB instance manually:
 ```bash
 cd backend
 npm run seed
+```
+
+To backfill `timezone` (`Asia/Kolkata`) on existing `Office` documents:
+```bash
+cd backend
+npm run backfill:timezone
 ```
 
 ### 2. Frontend

@@ -35,9 +35,29 @@ const officeSchema = new mongoose.Schema(
       type: String,
       default: '09:00 AM - 06:00 PM',
     },
+    timezone: {
+      type: String,
+      default: 'Asia/Kolkata',
+      validate: {
+        validator(tz) {
+          if (!tz) return false;
+          try {
+            Intl.DateTimeFormat(undefined, { timeZone: tz });
+            return true;
+          } catch {
+            return false;
+          }
+        },
+        message: 'Invalid IANA timezone identifier.',
+      },
+    },
     isActive: {
       type: Boolean,
       default: true,
+    },
+    ticketingEnabled: {
+      type: Boolean,
+      default: false,
     },
   },
   { timestamps: true }

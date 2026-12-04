@@ -2,26 +2,50 @@ const mongoose = require('mongoose');
 
 let memoryServer = null;
 
-async function connectDB() {
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function connectDB(options = {}) {
   const uri = process.env.MONGO_URI || 'mongodb://127.0.0.1:27017/queuewise';
-  const useMemory = process.env.USE_IN_MEMORY_DB === 'true';
+  const useMemory =
+    process.env.USE_MEMORY_DB === 'true' ||
+    (process.env.NODE_ENV === 'test' && process.env.USE_IN_MEMORY_DB === 'true');
 
   if (useMemory) {
+    console.warn(
+      '========================================================================\n' +
+        'WARNING: USE_MEMORY_DB=true is enabled. Running on ephemeral in-memory\n' +
+        'MongoDB. ALL DATA WILL BE LOST WHEN THE SERVER STOPS.\n' +
+        '========================================================================'
+    );
     return connectInMemory();
   }
 
-  try {
-    await mongoose.connect(uri, { serverSelectionTimeoutMS: 10000 });
-    console.log(`MongoDB connected: ${mongoose.connection.host} (db: ${mongoose.connection.name})`);
-    return { inMemory: false };
-  } catch (err) {
-    if (process.env.ALLOW_IN_MEMORY_FALLBACK === 'true' && process.env.NODE_ENV !== 'production') {
-      console.warn(`Local/remote MongoDB unavailable (${err.message}). Falling back to in-memory MongoDB...`);
-      return connectInMemory();
+  const maxRetries = options.maxRetries ?? 3;
+  const baseDelayMs = options.baseDelayMs ?? 1000;
+  let lastErr = null;
+
+  for (let attempt = 1; attempt <= maxRetries; attempt++) {
+    try {
+      await mongoose.connect(uri, { serverSelectionTimeoutMS: options.timeoutMs ?? 10000 });
+      console.log(`MongoDB connected: ${mongoose.connection.host} (db: ${mongoose.connection.name})`);
+      return { inMemory: false };
+    } catch (err) {
+      lastErr = err;
+      if (attempt < maxRetries) {
+        const delay = baseDelayMs * Math.pow(2, attempt - 1);
+        console.warn(
+          `MongoDB connection attempt ${attempt}/${maxRetries} failed (${err.message}). Retrying in ${delay}ms...`
+        );
+        await sleep(delay);
+      }
     }
-    console.error(`MongoDB connection failed: ${err.message}`);
-    throw err;
   }
+
+  throw new Error(
+    `Failed to connect to MongoDB at ${uri} after ${maxRetries} attempts: ${lastErr?.message}`
+  );
 }
 
 async function connectInMemory() {

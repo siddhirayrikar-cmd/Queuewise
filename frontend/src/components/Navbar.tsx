@@ -34,6 +34,7 @@ export const Navbar: React.FC = () => {
   const isStaffOrManager =
     user && ['STAFF', 'ORGANIZATION_ADMIN', 'SUPER_ADMIN'].includes(user.role);
   const isManager = user && ['ORGANIZATION_ADMIN', 'SUPER_ADMIN'].includes(user.role);
+  const isSuperAdmin = user?.role === 'SUPER_ADMIN';
 
   return (
     <header className="sticky top-0 z-40 bg-slate-900 border-b border-slate-800 text-white">
@@ -65,6 +66,12 @@ export const Navbar: React.FC = () => {
             {isManager && (
               <Link to="/manager" className={navLinkClass('/manager')}>
                 Manager Dashboard
+              </Link>
+            )}
+
+            {isSuperAdmin && (
+              <Link to="/super-admin" className={navLinkClass('/super-admin')}>
+                Super Admin
               </Link>
             )}
           </nav>
@@ -129,6 +136,15 @@ export const Navbar: React.FC = () => {
               className={`block ${navLinkClass('/manager')}`}
             >
               Manager Dashboard
+            </Link>
+          )}
+          {isSuperAdmin && (
+            <Link
+              to="/super-admin"
+              onClick={() => setMobileMenuOpen(false)}
+              className={`block ${navLinkClass('/super-admin')}`}
+            >
+              Super Admin
             </Link>
           )}
           <div className="pt-2 mt-2 border-t border-slate-800">

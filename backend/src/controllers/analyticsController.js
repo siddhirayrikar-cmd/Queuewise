@@ -16,30 +16,35 @@ const getOfficeAnalytics = asyncHandler(async (req, res) => {
     return res.status(400).json({ message: 'Invalid office ID.' });
   }
 
-  if (!canAccessOffice(req.user, id)) {
+  if (!(await canAccessOffice(req.user, id))) {
     return res.status(403).json({ message: 'Forbidden: cannot access analytics for this office.' });
   }
 
+  const office = await Office.findById(id).populate('organizationId', 'name').lean();
+  if (!office) {
+    return res.status(404).json({ message: 'Office not found.' });
+  }
+
   const officeObjId = new mongoose.Types.ObjectId(id);
+  const timezone = office.timezone || 'Asia/Kolkata';
 
   const [
-    office,
     queues,
     counters,
     hourlyUpdates,
     dayOfWeekUpdates,
+    dailyTrend,
     recentLogs,
     feedbackAgg,
     observationCount,
   ] = await Promise.all([
-    Office.findById(id).populate('organizationId', 'name').lean(),
     Queue.find({ officeId: id }).populate('serviceId', 'name').populate('departmentId', 'name').lean(),
     Counter.find({ officeId: id }).populate('departmentId', 'name').lean(),
     QueueUpdate.aggregate([
-      { $match: { officeId: officeObjId } },
+      { $match: { officeId: officeObjId, type: { $ne: 'COUNTER_CHANGE' } } },
       {
         $project: {
-          hour: { $hour: '$createdAt' },
+          hour: { $hour: { date: '$createdAt', timezone } },
           newSize: 1,
           avgEst: { $avg: ['$estimatedWaitMin', '$estimatedWaitMax'] },
         },
@@ -55,10 +60,10 @@ const getOfficeAnalytics = asyncHandler(async (req, res) => {
       { $sort: { _id: 1 } },
     ]),
     QueueUpdate.aggregate([
-      { $match: { officeId: officeObjId } },
+      { $match: { officeId: officeObjId, type: { $ne: 'COUNTER_CHANGE' } } },
       {
         $project: {
-          dayOfWeek: { $dayOfWeek: '$createdAt' },
+          dayOfWeek: { $dayOfWeek: { date: '$createdAt', timezone } },
           newSize: 1,
           avgEst: { $avg: ['$estimatedWaitMin', '$estimatedWaitMax'] },
         },
@@ -72,6 +77,26 @@ const getOfficeAnalytics = asyncHandler(async (req, res) => {
         },
       },
       { $sort: { _id: 1 } },
+    ]),
+    QueueUpdate.aggregate([
+      { $match: { officeId: officeObjId, type: { $ne: 'COUNTER_CHANGE' } } },
+      {
+        $project: {
+          date: { $dateToString: { format: '%Y-%m-%d', date: '$createdAt', timezone } },
+          newSize: 1,
+          avgEst: { $avg: ['$estimatedWaitMin', '$estimatedWaitMax'] },
+        },
+      },
+      {
+        $group: {
+          _id: '$date',
+          avgQueueSize: { $avg: '$newSize' },
+          avgWaitMinutes: { $avg: '$avgEst' },
+          updatesCount: { $sum: 1 },
+        },
+      },
+      { $sort: { _id: -1 } },
+      { $limit: 14 },
     ]),
     QueueUpdate.find({ officeId: id })
       .populate('serviceId', 'name')
@@ -91,10 +116,6 @@ const getOfficeAnalytics = asyncHandler(async (req, res) => {
     ]),
     VisitorObservation.countDocuments({ officeId: id }),
   ]);
-
-  if (!office) {
-    return res.status(404).json({ message: 'Office not found.' });
-  }
 
   const dayNames = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
   const peakHours = hourlyUpdates.map((h) => ({
@@ -144,6 +165,13 @@ const getOfficeAnalytics = asyncHandler(async (req, res) => {
     },
     peakHours,
     busiestDays,
+    dailyTrend: dailyTrend.map((d) => ({
+      date: d._id,
+      avgQueueSize: Math.round(d.avgQueueSize * 10) / 10,
+      avgWaitMinutes: Math.round(d.avgWaitMinutes),
+      updatesCount: d.updatesCount,
+    })),
+    timezone,
     serviceBreakdown: queues.map((q) => ({
       serviceId: q.serviceId?._id,
       serviceName: q.serviceId?.name || 'Service',
