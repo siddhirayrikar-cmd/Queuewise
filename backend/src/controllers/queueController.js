@@ -1,12 +1,26 @@
+const mongoose = require('mongoose');
+const { z } = require('zod');
 const Queue = require('../models/Queue');
 const QueueUpdate = require('../models/QueueUpdate');
+const Office = require('../models/Office');
 const Service = require('../models/Service');
 const Counter = require('../models/Counter');
 const VisitorObservation = require('../models/VisitorObservation');
 const Feedback = require('../models/Feedback');
 const { asyncHandler } = require('../middleware/errorHandler');
 const { canAccessOffice } = require('../middleware/auth');
+const { parseBody } = require('../utils/validation');
 const { calculateWaitEstimate, blendObservations } = require('../services/estimationService');
+const queueEvents = require('../services/queueEvents');
+
+const mutateQueueSchema = z.object({
+  delta: z.coerce.number().int().min(-500).max(500).optional(),
+  newSize: z.coerce.number().int().min(0).max(5000).optional(),
+  currentSize: z.coerce.number().int().min(0).max(5000).optional(),
+  avgServiceTime: z.coerce.number().min(1).max(180).optional(),
+  isDelayed: z.boolean().optional(),
+  delayReason: z.string().trim().max(240).optional(),
+});
 
 const getQueueByService = asyncHandler(async (req, res) => {
   const { serviceId } = req.params;
@@ -62,82 +76,166 @@ const getQueuesByOffice = asyncHandler(async (req, res) => {
   res.json({ queues: enriched, services, counters });
 });
 
+const streamOfficeQueues = asyncHandler(async (req, res) => {
+  const { officeId } = req.params;
+  if (!mongoose.Types.ObjectId.isValid(officeId)) {
+    return res.status(400).json({ message: 'Invalid office ID.' });
+  }
+
+  const office = await Office.findById(officeId).select('_id isActive').lean();
+  if (!office) {
+    return res.status(404).json({ message: 'Office not found.' });
+  }
+
+  if (!office.isActive && !(await canAccessOffice(req.user, officeId))) {
+    return res.status(403).json({ message: 'Forbidden: office is inactive.' });
+  }
+
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders?.();
+
+  res.write(`event: connected\ndata: ${JSON.stringify({ officeId, timestamp: new Date().toISOString() })}\n\n`);
+
+  const unsubscribe = queueEvents.subscribeOfficeUpdates(officeId, (payload) => {
+    res.write(`event: queue_update\ndata: ${JSON.stringify(payload)}\n\n`);
+  });
+
+  const keepAlive = setInterval(() => {
+    res.write(': keepalive\n\n');
+  }, 25000);
+
+  req.on('close', () => {
+    clearInterval(keepAlive);
+    unsubscribe();
+    res.end();
+  });
+});
+
 const mutateQueue = async (req, res) => {
   const { id } = req.params;
-  const queue = await Queue.findById(id);
-  if (!queue) {
+  if (!mongoose.Types.ObjectId.isValid(id)) {
+    return res.status(400).json({ message: 'Invalid queue ID.' });
+  }
+
+  const parsed = parseBody(mutateQueueSchema, req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ message: parsed.message, errors: parsed.errors });
+  }
+
+  const existingQueue = await Queue.findById(id).lean();
+  if (!existingQueue) {
     return res.status(404).json({ message: 'Queue not found.' });
   }
 
-  if (!canAccessOffice(req.user, queue.officeId)) {
+  if (!(await canAccessOffice(req.user, existingQueue.officeId))) {
     return res.status(403).json({
       message: 'Forbidden: you are not assigned to this office.',
     });
   }
 
-  const previousSize = queue.currentSize;
-  const { currentSize, newSize, delta, avgServiceTime, delayReason, isDelayed } = req.body;
+  const { currentSize, newSize, delta, avgServiceTime, delayReason, isDelayed } = parsed.data;
 
-  if (delta !== undefined && delta !== null) {
-    queue.currentSize = Math.max(0, queue.currentSize + Number(delta));
-  } else if (newSize !== undefined) {
-    queue.currentSize = Math.max(0, Number(newSize));
-  } else if (currentSize !== undefined) {
-    queue.currentSize = Math.max(0, Number(currentSize));
-  }
+  // Sync activeCounters from Counter collection
+  const openCounters = await Counter.countDocuments({
+    departmentId: existingQueue.departmentId,
+    status: 'OPEN',
+  });
+
+  const filter = { _id: id };
+  const setFields = {
+    activeCounters: openCounters,
+    lastOfficialUpdateAt: new Date(),
+    updatedBy: req.user.id,
+  };
 
   if (avgServiceTime !== undefined) {
-    queue.avgServiceTime = Math.max(1, Math.min(180, Number(avgServiceTime)));
-    await Service.findByIdAndUpdate(queue.serviceId, {
-      avgServiceTimeMinutes: queue.avgServiceTime,
+    const clampedAvg = Math.max(1, Math.min(180, Number(avgServiceTime)));
+    setFields.avgServiceTime = clampedAvg;
+    await Service.findByIdAndUpdate(existingQueue.serviceId, {
+      avgServiceTimeMinutes: clampedAvg,
     });
   }
 
   if (typeof isDelayed === 'boolean') {
-    queue.isDelayed = isDelayed;
-    if (!isDelayed) queue.delayReason = '';
+    setFields.isDelayed = isDelayed;
+    if (!isDelayed) setFields.delayReason = '';
   }
   if (delayReason !== undefined) {
-    queue.delayReason = String(delayReason).trim();
-    if (queue.delayReason.length > 0 && isDelayed === undefined) {
-      queue.isDelayed = true;
+    setFields.delayReason = delayReason;
+    if (delayReason.length > 0 && isDelayed === undefined) {
+      setFields.isDelayed = true;
     }
   }
 
-  // Sync activeCounters from Counter collection
-  const openCounters = await Counter.countDocuments({
-    departmentId: queue.departmentId,
-    status: 'OPEN',
+  const updateDoc = { $set: setFields };
+
+  if (delta !== undefined && delta !== null) {
+    if (delta < 0) {
+      filter.currentSize = { $gte: -delta };
+    }
+    updateDoc.$inc = { currentSize: delta };
+  } else if (newSize !== undefined) {
+    setFields.currentSize = Math.max(0, newSize);
+  } else if (currentSize !== undefined) {
+    setFields.currentSize = Math.max(0, currentSize);
+  }
+
+  const updatedQueue = await Queue.findOneAndUpdate(filter, updateDoc, {
+    new: true,
+    runValidators: true,
   });
-  queue.activeCounters = openCounters;
-  queue.lastOfficialUpdateAt = new Date();
-  queue.updatedBy = req.user.id;
-  await queue.save();
+
+  if (!updatedQueue) {
+    return res.status(409).json({
+      message: 'Queue size cannot be negative.',
+    });
+  }
+
+  const previousSize =
+    delta !== undefined && delta !== null
+      ? updatedQueue.currentSize - delta
+      : existingQueue.currentSize;
 
   const estimate = calculateWaitEstimate({
-    queueSize: queue.currentSize,
-    activeCounters: queue.activeCounters,
-    avgServiceTime: queue.avgServiceTime,
-    isDelayed: queue.isDelayed,
-    delayReason: queue.delayReason,
+    queueSize: updatedQueue.currentSize,
+    activeCounters: updatedQueue.activeCounters,
+    avgServiceTime: updatedQueue.avgServiceTime,
+    isDelayed: updatedQueue.isDelayed,
+    delayReason: updatedQueue.delayReason,
   });
 
-  const auditLog = await QueueUpdate.create({
-    queueId: queue._id,
-    serviceId: queue.serviceId,
-    officeId: queue.officeId,
-    departmentId: queue.departmentId,
-    previousSize,
-    newSize: queue.currentSize,
-    avgServiceTime: queue.avgServiceTime,
-    activeCounters: queue.activeCounters,
-    estimatedWaitMin: estimate.minWaitMinutes,
-    estimatedWaitMax: estimate.maxWaitMinutes,
-    delayReason: queue.delayReason,
-    updatedBy: req.user.id,
+  let auditLog = null;
+  try {
+    auditLog = await QueueUpdate.create({
+      queueId: updatedQueue._id,
+      serviceId: updatedQueue.serviceId,
+      officeId: updatedQueue.officeId,
+      departmentId: updatedQueue.departmentId,
+      type: 'QUEUE_UPDATE',
+      previousSize,
+      newSize: updatedQueue.currentSize,
+      avgServiceTime: updatedQueue.avgServiceTime,
+      activeCounters: updatedQueue.activeCounters,
+      estimatedWaitMin: estimate.minWaitMinutes,
+      estimatedWaitMax: estimate.maxWaitMinutes,
+      delayReason: updatedQueue.delayReason,
+      updatedBy: req.user.id,
+    });
+  } catch (auditErr) {
+    console.error('Failed to write QueueUpdate audit log:', auditErr);
+  }
+
+  queueEvents.publishOfficeUpdate(updatedQueue.officeId, {
+    type: 'QUEUE_UPDATE',
+    queueId: updatedQueue._id.toString(),
+    serviceId: updatedQueue.serviceId.toString(),
+    currentSize: updatedQueue.currentSize,
+    estimate,
   });
 
-  res.json({ queue, estimate, auditLog });
+  res.json({ queue: updatedQueue, estimate, auditLog });
 };
 
 const updateQueue = asyncHandler(mutateQueue);
@@ -199,6 +297,7 @@ const submitFeedback = asyncHandler(async (req, res) => {
 module.exports = {
   getQueueByService,
   getQueuesByOffice,
+  streamOfficeQueues,
   updateQueue,
   addQueueUpdate,
   submitObservation,

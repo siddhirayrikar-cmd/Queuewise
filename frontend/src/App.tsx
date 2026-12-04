@@ -8,6 +8,7 @@ import { OfficeDetailPage } from './pages/OfficeDetailPage';
 import { LoginPage } from './pages/LoginPage';
 import { StaffConsolePage } from './pages/StaffConsolePage';
 import { OrgAdminPage } from './pages/OrgAdminPage';
+import { SuperAdminPage } from './pages/SuperAdminPage';
 
 export const App: React.FC = () => {
   return (
@@ -33,6 +34,14 @@ export const App: React.FC = () => {
                 element={
                   <ProtectedRoute allowedRoles={['ORGANIZATION_ADMIN', 'SUPER_ADMIN']}>
                     <OrgAdminPage />
+                  </ProtectedRoute>
+                }
+              />
+              <Route
+                path="/super-admin"
+                element={
+                  <ProtectedRoute allowedRoles={['SUPER_ADMIN']}>
+                    <SuperAdminPage />
                   </ProtectedRoute>
                 }
               />

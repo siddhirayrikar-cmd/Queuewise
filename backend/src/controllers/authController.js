@@ -1,32 +1,113 @@
+const crypto = require('crypto');
 const { User, ROLES } = require('../models/User');
+const RefreshToken = require('../models/RefreshToken');
 const { signToken } = require('../middleware/auth');
+const { generateCsrfToken } = require('../middleware/csrf');
 const { asyncHandler } = require('../middleware/errorHandler');
+const {
+  validatePassword,
+  parseBody,
+  registerSchema,
+  loginSchema,
+  createManagedUserSchema,
+} = require('../utils/validation');
+
+const REFRESH_TTL_DAYS = Number(process.env.REFRESH_TOKEN_TTL_DAYS || 7);
+
+function hashRefreshToken(rawToken) {
+  return crypto.createHash('sha256').update(rawToken).digest('hex');
+}
+
+function cookieBaseOptions() {
+  const isProd = process.env.NODE_ENV === 'production';
+  return {
+    httpOnly: true,
+    secure: isProd,
+    sameSite: 'strict',
+  };
+}
+
+function setAuthCookies(res, accessToken, rawRefreshToken) {
+  const isProd = process.env.NODE_ENV === 'production';
+  const csrfToken = generateCsrfToken();
+
+  res.cookie('qw_access_token', accessToken, {
+    ...cookieBaseOptions(),
+    maxAge: 15 * 60 * 1000,
+    path: '/',
+  });
+
+  res.cookie('qw_refresh_token', rawRefreshToken, {
+    ...cookieBaseOptions(),
+    maxAge: REFRESH_TTL_DAYS * 24 * 60 * 60 * 1000,
+    path: '/api/auth',
+  });
+
+  res.cookie('qw_csrf', csrfToken, {
+    httpOnly: false,
+    secure: isProd,
+    sameSite: 'strict',
+    maxAge: REFRESH_TTL_DAYS * 24 * 60 * 60 * 1000,
+    path: '/',
+  });
+}
+
+function clearAuthCookies(res) {
+  res.clearCookie('qw_access_token', { path: '/' });
+  res.clearCookie('qw_refresh_token', { path: '/api/auth' });
+  res.clearCookie('qw_csrf', { path: '/' });
+}
+
+async function issueSessionTokens(user, res, existingFamilyId = null) {
+  const accessToken = signToken(user);
+  const rawRefresh = crypto.randomBytes(48).toString('hex');
+  const tokenHash = hashRefreshToken(rawRefresh);
+  const familyId = existingFamilyId || crypto.randomUUID();
+  const expiresAt = new Date(Date.now() + REFRESH_TTL_DAYS * 24 * 60 * 60 * 1000);
+
+  await RefreshToken.create({
+    userId: user._id,
+    tokenHash,
+    familyId,
+    expiresAt,
+  });
+
+  setAuthCookies(res, accessToken, rawRefresh);
+  return { accessToken, tokenHash };
+}
 
 const register = asyncHandler(async (req, res) => {
-  const { name, email, password } = req.body;
-  if (!name || !email || !password) {
-    return res.status(400).json({ message: 'Name, email, and password are required.' });
+  const parsed = parseBody(registerSchema, req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ message: parsed.message, errors: parsed.errors });
   }
-  if (password.length < 6) {
-    return res.status(400).json({ message: 'Password must be at least 6 characters.' });
+  const { name, email, password } = parsed.data;
+
+  const pwCheck = validatePassword(password);
+  if (!pwCheck.valid) {
+    return res.status(400).json({
+      message: pwCheck.errors[0],
+      errors: { password: pwCheck.errors },
+    });
   }
 
-  const existing = await User.findOne({ email: email.toLowerCase().trim() });
+  const normalizedEmail = email.toLowerCase().trim();
+  const existing = await User.findOne({ email: normalizedEmail });
   if (existing) {
     return res.status(409).json({ message: 'An account with this email already exists.' });
   }
 
   const passwordHash = await User.hashPassword(password);
   const user = await User.create({
-    name: name.trim(),
-    email: email.toLowerCase().trim(),
+    name,
+    email: normalizedEmail,
     passwordHash,
     role: 'PUBLIC_USER',
   });
 
-  const token = signToken(user);
+  const { accessToken } = await issueSessionTokens(user, res);
   res.status(201).json({
-    token,
+    token: accessToken,
     user: {
       id: user._id,
       name: user.name,
@@ -39,10 +120,11 @@ const register = asyncHandler(async (req, res) => {
 });
 
 const login = asyncHandler(async (req, res) => {
-  const { email, password } = req.body;
-  if (!email || !password) {
-    return res.status(400).json({ message: 'Email and password are required.' });
+  const parsed = parseBody(loginSchema, req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ message: parsed.message, errors: parsed.errors });
   }
+  const { email, password } = parsed.data;
 
   const user = await User.findOne({ email: email.toLowerCase().trim() }).select('+passwordHash');
   if (!user || !user.isActive) {
@@ -54,9 +136,9 @@ const login = asyncHandler(async (req, res) => {
     return res.status(401).json({ message: 'Invalid email or password.' });
   }
 
-  const token = signToken(user);
+  const { accessToken } = await issueSessionTokens(user, res);
   res.json({
-    token,
+    token: accessToken,
     user: {
       id: user._id,
       name: user.name,
@@ -69,7 +151,83 @@ const login = asyncHandler(async (req, res) => {
   });
 });
 
+const refresh = asyncHandler(async (req, res) => {
+  const rawRefresh = req.cookies?.qw_refresh_token;
+  if (!rawRefresh) {
+    return res.status(401).json({ message: 'Missing refresh token.' });
+  }
+
+  const tokenHash = hashRefreshToken(rawRefresh);
+  const stored = await RefreshToken.findOne({ tokenHash });
+  if (!stored) {
+    clearAuthCookies(res);
+    return res.status(401).json({ message: 'Invalid refresh token.' });
+  }
+
+  // Reuse detection: if token was already revoked, revoke entire family
+  if (stored.revokedAt) {
+    await RefreshToken.updateMany(
+      { familyId: stored.familyId, revokedAt: null },
+      { $set: { revokedAt: new Date() } }
+    );
+    clearAuthCookies(res);
+    return res.status(401).json({ message: 'Refresh token reuse detected. Session revoked.' });
+  }
+
+  if (stored.expiresAt <= new Date()) {
+    clearAuthCookies(res);
+    return res.status(401).json({ message: 'Refresh token expired.' });
+  }
+
+  const user = await User.findById(stored.userId);
+  if (!user || !user.isActive) {
+    clearAuthCookies(res);
+    return res.status(401).json({ message: 'Invalid or deactivated user account.' });
+  }
+
+  const { accessToken, tokenHash: newHash } = await issueSessionTokens(user, res, stored.familyId);
+  stored.revokedAt = new Date();
+  stored.replacedByHash = newHash;
+  await stored.save();
+
+  res.json({
+    token: accessToken,
+    user: {
+      id: user._id,
+      name: user.name,
+      email: user.email,
+      role: user.role,
+      organizationId: user.organizationId,
+      officeId: user.officeId,
+      departmentId: user.departmentId,
+    },
+  });
+});
+
+const logout = asyncHandler(async (req, res) => {
+  const rawRefresh = req.cookies?.qw_refresh_token;
+  if (rawRefresh) {
+    const tokenHash = hashRefreshToken(rawRefresh);
+    await RefreshToken.updateOne(
+      { tokenHash, revokedAt: null },
+      { $set: { revokedAt: new Date() } }
+    );
+  }
+  clearAuthCookies(res);
+  res.json({ message: 'Logged out successfully.' });
+});
+
 const getMe = asyncHandler(async (req, res) => {
+  if (!req.cookies?.qw_csrf) {
+    const isProd = process.env.NODE_ENV === 'production';
+    res.cookie('qw_csrf', generateCsrfToken(), {
+      httpOnly: false,
+      secure: isProd,
+      sameSite: 'strict',
+      maxAge: REFRESH_TTL_DAYS * 24 * 60 * 60 * 1000,
+      path: '/',
+    });
+  }
   res.json({ user: req.user });
 });
 
@@ -91,9 +249,19 @@ const listUsers = asyncHandler(async (req, res) => {
 });
 
 const createManagedUser = asyncHandler(async (req, res) => {
-  const { name, email, password, role, organizationId, officeId, departmentId } = req.body;
-  if (!name || !email || !password) {
-    return res.status(400).json({ message: 'Name, email, and password are required.' });
+  const parsed = parseBody(createManagedUserSchema, req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ message: parsed.message, errors: parsed.errors });
+  }
+
+  const { name, email, password, role, organizationId, officeId, departmentId } = parsed.data;
+
+  const pwCheck = validatePassword(password);
+  if (!pwCheck.valid) {
+    return res.status(400).json({
+      message: pwCheck.errors[0],
+      errors: { password: pwCheck.errors },
+    });
   }
 
   const requestedRole = role || 'STAFF';
@@ -107,15 +275,16 @@ const createManagedUser = asyncHandler(async (req, res) => {
     });
   }
 
-  const existing = await User.findOne({ email: email.toLowerCase().trim() });
+  const normalizedEmail = email.toLowerCase().trim();
+  const existing = await User.findOne({ email: normalizedEmail });
   if (existing) {
     return res.status(409).json({ message: 'Email already registered.' });
   }
 
   const passwordHash = await User.hashPassword(password);
   const newUser = await User.create({
-    name: name.trim(),
-    email: email.toLowerCase().trim(),
+    name,
+    email: normalizedEmail,
     passwordHash,
     role: requestedRole,
     organizationId:
@@ -176,6 +345,8 @@ const updateManagedUser = asyncHandler(async (req, res) => {
 module.exports = {
   register,
   login,
+  refresh,
+  logout,
   getMe,
   listUsers,
   createManagedUser,
