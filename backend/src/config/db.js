@@ -11,14 +11,15 @@ async function connectDB() {
   }
 
   try {
-    await mongoose.connect(uri, { serverSelectionTimeoutMS: 3000 });
-    console.log(`MongoDB connected: ${mongoose.connection.host}`);
+    await mongoose.connect(uri, { serverSelectionTimeoutMS: 10000 });
+    console.log(`MongoDB connected: ${mongoose.connection.host} (db: ${mongoose.connection.name})`);
     return { inMemory: false };
   } catch (err) {
-    if (process.env.NODE_ENV !== 'production') {
-      console.warn(`Local/remote MongoDB unavailable (${err.message}). Falling back to in-memory MongoDB for local development...`);
+    if (process.env.ALLOW_IN_MEMORY_FALLBACK === 'true' && process.env.NODE_ENV !== 'production') {
+      console.warn(`Local/remote MongoDB unavailable (${err.message}). Falling back to in-memory MongoDB...`);
       return connectInMemory();
     }
+    console.error(`MongoDB connection failed: ${err.message}`);
     throw err;
   }
 }

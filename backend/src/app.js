@@ -2,6 +2,7 @@ const express = require('express');
 const cors = require('cors');
 const helmet = require('helmet');
 const morgan = require('morgan');
+const mongoose = require('mongoose');
 
 const authRoutes = require('./routes/authRoutes');
 const officeRoutes = require('./routes/officeRoutes');
@@ -28,6 +29,7 @@ app.get('/api/health', (_req, res) => {
   res.json({
     status: 'ok',
     service: 'queuewise-api',
+    database: mongoose.connection.readyState === 1 ? 'connected' : 'disconnected',
     timestamp: new Date().toISOString(),
   });
 });

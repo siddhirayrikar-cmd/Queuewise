@@ -7,13 +7,11 @@ const { User } = require('./models/User');
 const PORT = process.env.PORT || 5000;
 
 async function startServer() {
-  const { inMemory } = await connectDB();
+  await connectDB();
 
-  if (inMemory) {
-    const userCount = await User.countDocuments();
-    if (userCount === 0) {
-      await seedDatabase({ silent: false });
-    }
+  const userCount = await User.countDocuments();
+  if (userCount === 0) {
+    await seedDatabase({ silent: false });
   }
 
   app.listen(PORT, () => {
