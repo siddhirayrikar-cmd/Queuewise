@@ -5,6 +5,7 @@ const { asyncHandler } = require('../middleware/errorHandler');
 const { canAccessOffice } = require('../middleware/auth');
 const { calculateWaitEstimate } = require('../services/estimationService');
 const queueEvents = require('../services/queueEvents');
+const { emitQueueUpdated } = require('../services/socket');
 
 const listCounters = asyncHandler(async (req, res) => {
   const { officeId, departmentId } = req.query;
@@ -114,11 +115,13 @@ const updateCounterStatus = asyncHandler(async (req, res) => {
 
   if (auditDocs.length > 0) {
     await QueueUpdate.insertMany(auditDocs);
-    queueEvents.publishOfficeUpdate(counter.officeId, {
+    const payload = {
       type: 'COUNTER_CHANGE',
       departmentId: counter.departmentId.toString(),
       openCountersInDepartment: openCount,
-    });
+    };
+    queueEvents.publishOfficeUpdate(counter.officeId, payload);
+    emitQueueUpdated(counter.officeId, payload);
   }
 
   res.json({ counter, openCountersInDepartment: openCount });

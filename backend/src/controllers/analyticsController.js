@@ -35,6 +35,7 @@ const getOfficeAnalytics = asyncHandler(async (req, res) => {
     dayOfWeekUpdates,
     dailyTrend,
     recentLogs,
+    totalUpdatesCount,
     feedbackAgg,
     observationCount,
   ] = await Promise.all([
@@ -102,8 +103,9 @@ const getOfficeAnalytics = asyncHandler(async (req, res) => {
       .populate('serviceId', 'name')
       .populate('updatedBy', 'name role')
       .sort({ createdAt: -1 })
-      .limit(15)
+      .limit(25)
       .lean(),
+    QueueUpdate.countDocuments({ officeId: id }),
     Feedback.aggregate([
       { $match: { officeId: officeObjId } },
       {
@@ -161,7 +163,7 @@ const getOfficeAnalytics = asyncHandler(async (req, res) => {
       totalCounters: counters.length,
       counterUtilizationRate,
       observationCount,
-      totalUpdatesLogged: recentLogs.length,
+      totalUpdatesLogged: totalUpdatesCount,
     },
     peakHours,
     busiestDays,

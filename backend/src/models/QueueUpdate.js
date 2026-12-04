@@ -65,6 +65,22 @@ const queueUpdateSchema = new mongoose.Schema(
       type: String,
       default: '',
     },
+    date: {
+      type: String,
+      default: () => new Date().toISOString().slice(0, 10),
+      index: true,
+    },
+    hourSlot: {
+      type: Number,
+      min: 0,
+      max: 23,
+      default: () => new Date().getUTCHours(),
+    },
+    source: {
+      type: String,
+      enum: ['ADMIN_MANUAL', 'STAFF_CONSOLE', 'SYSTEM'],
+      default: 'STAFF_CONSOLE',
+    },
     updatedBy: {
       type: mongoose.Schema.Types.ObjectId,
       ref: 'User',

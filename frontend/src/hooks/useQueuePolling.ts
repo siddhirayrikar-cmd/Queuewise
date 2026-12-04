@@ -1,6 +1,5 @@
 import { useEffect, useRef } from 'react';
-
-const baseURL = import.meta.env.VITE_API_BASE_URL || '/api';
+import { getSocket } from '../services/socket';
 
 export function useQueuePolling(
   callback: () => void | Promise<void>,
@@ -17,74 +16,76 @@ export function useQueuePolling(
   useEffect(() => {
     if (!enabled) return;
 
+    const socket = getSocket();
     let pollId: ReturnType<typeof setInterval> | null = null;
-    let eventSource: EventSource | null = null;
-    let disposed = false;
 
-    const stopAll = () => {
-      if (pollId) {
-        clearInterval(pollId);
-        pollId = null;
-      }
-      if (eventSource) {
-        eventSource.close();
-        eventSource = null;
-      }
-    };
-
-    const startPolling = () => {
-      if (pollId || disposed) return;
+    const startFallbackPoll = () => {
+      if (pollId) return;
       pollId = setInterval(() => {
-        if (!document.hidden) {
+        if (!document.hidden && !socket.connected) {
           void savedCallback.current();
         }
       }, intervalMs);
     };
 
-    const startStreamOrPoll = () => {
-      if (disposed || document.hidden) return;
-
-      if (officeId && typeof EventSource !== 'undefined') {
-        try {
-          eventSource = new EventSource(`${baseURL}/queues/${officeId}/stream`, {
-            withCredentials: true,
-          });
-          eventSource.addEventListener('queue_update', () => {
-            void savedCallback.current();
-          });
-          eventSource.onerror = () => {
-            if (eventSource) {
-              eventSource.close();
-              eventSource = null;
-            }
-            startPolling();
-          };
-          return;
-        } catch {
-          startPolling();
-          return;
-        }
+    const stopFallbackPoll = () => {
+      if (pollId) {
+        clearInterval(pollId);
+        pollId = null;
       }
+    };
 
-      startPolling();
+    const joinRoomIfNeeded = () => {
+      if (officeId) {
+        socket.emit('joinBranch', officeId);
+      }
+    };
+
+    const handleConnect = () => {
+      stopFallbackPoll();
+      joinRoomIfNeeded();
+      void savedCallback.current();
+    };
+
+    const handleDisconnect = () => {
+      startFallbackPoll();
+    };
+
+    const handleQueueUpdated = () => {
+      if (!document.hidden) {
+        void savedCallback.current();
+      }
     };
 
     const handleVisibilityChange = () => {
-      if (document.hidden) {
-        stopAll();
-      } else {
+      if (!document.hidden) {
         void savedCallback.current();
-        startStreamOrPoll();
+        if (!socket.connected) {
+          socket.connect();
+        }
       }
     };
 
-    startStreamOrPoll();
+    if (socket.connected) {
+      joinRoomIfNeeded();
+    } else {
+      startFallbackPoll();
+    }
+
+    socket.on('connect', handleConnect);
+    socket.on('disconnect', handleDisconnect);
+    socket.on(officeId ? 'queueUpdated' : 'directoryUpdated', handleQueueUpdated);
     document.addEventListener('visibilitychange', handleVisibilityChange);
 
     return () => {
-      disposed = true;
+      if (officeId) {
+        socket.emit('leaveBranch', officeId);
+      }
+      socket.off('connect', handleConnect);
+      socket.off('disconnect', handleDisconnect);
+      socket.off(officeId ? 'queueUpdated' : 'directoryUpdated', handleQueueUpdated);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
-      stopAll();
+      stopFallbackPoll();
     };
   }, [intervalMs, enabled, officeId]);
 }

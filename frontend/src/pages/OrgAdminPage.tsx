@@ -1,8 +1,23 @@
 import React, { useEffect, useState, useCallback } from 'react';
 import { CheckCircle2 } from 'lucide-react';
+import {
+  ResponsiveContainer,
+  BarChart,
+  Bar,
+  XAxis,
+  YAxis,
+  Tooltip,
+  CartesianGrid,
+} from 'recharts';
 import { api } from '../services/api';
 import { useAuth } from '../context/AuthContext';
 import { OfficeSummaryItem } from '../types';
+
+interface OfficeQueueSummary {
+  _id: string;
+  serviceId: { _id: string; name: string };
+  currentSize: number;
+}
 
 interface OfficeAnalyticsData {
   office: { _id: string; name: string; category: string };
@@ -13,6 +28,7 @@ interface OfficeAnalyticsData {
     totalCounters: number;
     counterUtilizationRate: number;
     observationCount: number;
+    totalUpdatesLogged?: number;
   };
   peakHours: Array<{ hour: number; label: string; avgQueueSize: number; avgWaitMinutes: number }>;
   busiestDays: Array<{ day: string; avgQueueSize: number; avgWaitMinutes: number }>;
@@ -21,6 +37,9 @@ interface OfficeAnalyticsData {
     serviceId?: { name: string };
     previousSize: number;
     newSize: number;
+    date?: string;
+    hourSlot?: number;
+    source?: string;
     updatedBy?: { name: string };
     createdAt: string;
   }>;
@@ -33,6 +52,12 @@ export const OrgAdminPage: React.FC = () => {
   const [analytics, setAnalytics] = useState<OfficeAnalyticsData | null>(null);
   const [activeTab, setActiveTab] = useState<'analytics' | 'setup'>('analytics');
   const [departments, setDepartments] = useState<Array<{ _id: string; name: string }>>([]);
+  const [officeQueues, setOfficeQueues] = useState<OfficeQueueSummary[]>([]);
+  const [selectedQueueId, setSelectedQueueId] = useState<string>('');
+  const [peopleWaitingInput, setPeopleWaitingInput] = useState<string>('0');
+  const [obsDate, setObsDate] = useState<string>(() => new Date().toISOString().slice(0, 10));
+  const [obsHourSlot, setObsHourSlot] = useState<number>(() => new Date().getHours());
+  const [obsSaving, setObsSaving] = useState(false);
 
   const [deptName, setDeptName] = useState('');
   const [svcDeptId, setSvcDeptId] = useState('');
@@ -58,13 +83,20 @@ export const OrgAdminPage: React.FC = () => {
   const loadData = useCallback(async () => {
     if (!selectedOfficeId) return;
     try {
-      const [anRes, deptRes] = await Promise.all([
+      const [anRes, deptRes, qRes] = await Promise.all([
         api.get(`/analytics/office/${selectedOfficeId}`),
         api.get(`/offices/${selectedOfficeId}/departments`),
+        api.get(`/queues/office/${selectedOfficeId}`),
       ]);
       setAnalytics(anRes.data);
       const depts = deptRes.data.departments || [];
       setDepartments(depts);
+      const qList: OfficeQueueSummary[] = qRes.data.queues || [];
+      setOfficeQueues(qList);
+      if (qList.length > 0 && !qList.some((q) => q._id === selectedQueueId)) {
+        setSelectedQueueId(qList[0]._id);
+        setPeopleWaitingInput(String(qList[0].currentSize));
+      }
       if (depts.length > 0) {
         if (!svcDeptId) setSvcDeptId(depts[0]._id);
         if (!counterDeptId) setCounterDeptId(depts[0]._id);
@@ -72,7 +104,7 @@ export const OrgAdminPage: React.FC = () => {
     } catch (err) {
       console.error('Failed to load branch admin data:', err);
     }
-  }, [selectedOfficeId, svcDeptId, counterDeptId]);
+  }, [selectedOfficeId, svcDeptId, counterDeptId, selectedQueueId]);
 
   useEffect(() => {
     void loadData();
@@ -130,7 +162,23 @@ export const OrgAdminPage: React.FC = () => {
     notify('Staff account created');
   };
 
-  const maxPeakWait = Math.max(...(analytics?.peakHours.map((h) => h.avgWaitMinutes) || [1]), 1);
+  const handleManualQueueSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedQueueId) return;
+    setObsSaving(true);
+    try {
+      await api.post(`/queues/${selectedQueueId}/update`, {
+        newSize: Math.max(0, Number(peopleWaitingInput) || 0),
+        date: obsDate,
+        hourSlot: obsHourSlot,
+        source: 'ADMIN_MANUAL',
+      });
+      notify('Queue observation saved & broadcast');
+      void loadData();
+    } finally {
+      setObsSaving(false);
+    }
+  };
 
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6 space-y-5">
@@ -213,45 +261,139 @@ export const OrgAdminPage: React.FC = () => {
               </div>
             </div>
             <div className="bg-white border border-slate-200 rounded-lg p-4">
-              <div className="text-xs font-medium text-slate-500">Crowd Reports</div>
+              <div className="text-xs font-medium text-slate-500">Total Queue Updates</div>
               <div className="text-2xl font-bold text-slate-900 mt-1 tabular-nums">
-                {analytics.kpis.observationCount}
+                {analytics.kpis.totalUpdatesLogged ?? analytics.recentLogs.length}
               </div>
             </div>
           </div>
+
+          {/* Admin Queue Update Form */}
+          <form
+            onSubmit={handleManualQueueSubmit}
+            className="bg-white border border-slate-200 rounded-lg p-5 space-y-4"
+          >
+            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+              <div>
+                <h2 className="text-sm font-semibold text-slate-900">
+                  Submit Queue Observation
+                </h2>
+                <p className="text-xs text-slate-500">
+                  Saves a historical record in MongoDB, updates live branch queue, and broadcasts via Socket.IO.
+                </p>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 items-end">
+              <div className="lg:col-span-2">
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Service Queue
+                </label>
+                <select
+                  value={selectedQueueId}
+                  onChange={(e) => {
+                    setSelectedQueueId(e.target.value);
+                    const found = officeQueues.find((q) => q._id === e.target.value);
+                    if (found) setPeopleWaitingInput(String(found.currentSize));
+                  }}
+                  className="w-full rounded-md border border-slate-300 px-3 py-2 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-teal-600"
+                >
+                  {officeQueues.map((q) => (
+                    <option key={q._id} value={q._id}>
+                      {q.serviceId?.name || 'Service'} (Current: {q.currentSize})
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  People Waiting
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  max={5000}
+                  required
+                  value={peopleWaitingInput}
+                  onChange={(e) => setPeopleWaitingInput(e.target.value)}
+                  className="w-full rounded-md border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-teal-600"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">Date</label>
+                <input
+                  type="date"
+                  required
+                  value={obsDate}
+                  onChange={(e) => setObsDate(e.target.value)}
+                  className="w-full rounded-md border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-teal-600"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Hour Slot
+                </label>
+                <div className="flex gap-2">
+                  <select
+                    value={obsHourSlot}
+                    onChange={(e) => setObsHourSlot(Number(e.target.value))}
+                    className="flex-1 rounded-md border border-slate-300 px-2 py-2 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-teal-600"
+                  >
+                    {Array.from({ length: 24 }, (_, hr) => (
+                      <option key={hr} value={hr}>
+                        {String(hr).padStart(2, '0')}:00
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="submit"
+                    disabled={obsSaving || !selectedQueueId}
+                    className="px-4 py-2 rounded-md bg-teal-700 hover:bg-teal-600 text-white text-xs font-medium transition-colors disabled:opacity-60 cursor-pointer whitespace-nowrap"
+                  >
+                    {obsSaving ? 'Saving...' : 'Update'}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </form>
 
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
             <div className="bg-white border border-slate-200 rounded-lg p-5">
               <h2 className="text-sm font-semibold text-slate-900">Peak Congestion Hours</h2>
               <p className="text-xs text-slate-500 mb-4">
-                Aggregated from historical QueueUpdate audit logs
+                Historical average wait time (mins) and queue size by hour
               </p>
-              <div className="space-y-2.5">
-                {analytics.peakHours.map((h) => (
-                  <div key={h.hour} className="flex items-center gap-3 text-xs">
-                    <span className="w-12 font-medium text-slate-600 tabular-nums">
-                      {h.label}
-                    </span>
-                    <div className="flex-1 bg-slate-100 rounded-sm h-3 overflow-hidden">
-                      <div
-                        className="h-full bg-teal-600 rounded-sm"
-                        style={{
-                          width: `${Math.max(8, Math.round((h.avgWaitMinutes / maxPeakWait) * 100))}%`,
-                        }}
+              {analytics.peakHours.length === 0 ? (
+                <div className="h-56 flex items-center justify-center text-xs text-slate-400">
+                  Not enough historical updates yet.
+                </div>
+              ) : (
+                <div className="h-64 w-full">
+                  <ResponsiveContainer width="100%" height="100%">
+                    <BarChart data={analytics.peakHours}>
+                      <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
+                      <XAxis dataKey="label" tick={{ fontSize: 11, fill: '#475569' }} />
+                      <YAxis tick={{ fontSize: 11, fill: '#475569' }} />
+                      <Tooltip />
+                      <Bar
+                        dataKey="avgWaitMinutes"
+                        name="Avg Wait (mins)"
+                        fill="#0d9488"
+                        radius={[4, 4, 0, 0]}
                       />
-                    </div>
-                    <span className="w-24 text-right font-medium text-slate-700 tabular-nums">
-                      ~{h.avgWaitMinutes}m ({h.avgQueueSize} q)
-                    </span>
-                  </div>
-                ))}
-              </div>
+                    </BarChart>
+                  </ResponsiveContainer>
+                </div>
+              )}
             </div>
 
             <div className="bg-white border border-slate-200 rounded-lg p-5">
-              <h2 className="text-sm font-semibold text-slate-900">Recent Staff Queue Audit Logs</h2>
+              <h2 className="text-sm font-semibold text-slate-900">Recent Queue Audit Logs</h2>
               <p className="text-xs text-slate-500 mb-3">
-                Immutable timestamped record of official queue mutations
+                Immutable historical record of official queue observations
               </p>
               <div className="divide-y divide-slate-100 max-h-80 overflow-y-auto pr-1">
                 {analytics.recentLogs.map((log) => (
@@ -265,6 +407,10 @@ export const OrgAdminPage: React.FC = () => {
                       </div>
                       <div className="text-slate-500">
                         Updated by {log.updatedBy?.name || 'Staff'}
+                        {log.date ? ` • ${log.date}` : ''}
+                        {log.hourSlot !== undefined
+                          ? ` ${String(log.hourSlot).padStart(2, '0')}:00`
+                          : ''}
                       </div>
                     </div>
                     <span className="text-slate-400 tabular-nums">

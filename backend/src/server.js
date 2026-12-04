@@ -1,8 +1,10 @@
 require('dotenv').config();
+const http = require('http');
 const app = require('./app');
 const { connectDB } = require('./config/db');
 const { seedDatabase } = require('./seed/seedData');
 const { User } = require('./models/User');
+const { initSocketServer } = require('./services/socket');
 
 const PORT = process.env.PORT || 5000;
 
@@ -16,8 +18,11 @@ async function startServer() {
     }
   }
 
-  app.listen(PORT, () => {
-    console.log(`QueueWise API server running on http://localhost:${PORT}`);
+  const server = http.createServer(app);
+  initSocketServer(server);
+
+  server.listen(PORT, () => {
+    console.log(`QueueWise API & Socket.IO server running on http://localhost:${PORT}`);
   });
 }
 

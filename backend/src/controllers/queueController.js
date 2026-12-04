@@ -12,6 +12,7 @@ const { canAccessOffice } = require('../middleware/auth');
 const { parseBody } = require('../utils/validation');
 const { calculateWaitEstimate, blendObservations } = require('../services/estimationService');
 const queueEvents = require('../services/queueEvents');
+const { emitQueueUpdated } = require('../services/socket');
 
 const mutateQueueSchema = z.object({
   delta: z.coerce.number().int().min(-500).max(500).optional(),
@@ -20,6 +21,9 @@ const mutateQueueSchema = z.object({
   avgServiceTime: z.coerce.number().min(1).max(180).optional(),
   isDelayed: z.boolean().optional(),
   delayReason: z.string().trim().max(240).optional(),
+  date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'date must be YYYY-MM-DD').optional(),
+  hourSlot: z.coerce.number().int().min(0).max(23).optional(),
+  source: z.enum(['ADMIN_MANUAL', 'STAFF_CONSOLE', 'SYSTEM']).optional(),
 });
 
 const getQueueByService = asyncHandler(async (req, res) => {
@@ -135,7 +139,8 @@ const mutateQueue = async (req, res) => {
     });
   }
 
-  const { currentSize, newSize, delta, avgServiceTime, delayReason, isDelayed } = parsed.data;
+  const { currentSize, newSize, delta, avgServiceTime, delayReason, isDelayed, date, hourSlot, source } =
+    parsed.data;
 
   // Sync activeCounters from Counter collection
   const openCounters = await Counter.countDocuments({
@@ -208,6 +213,15 @@ const mutateQueue = async (req, res) => {
 
   let auditLog = null;
   try {
+    const now = new Date();
+    const resolvedDate = date || now.toISOString().slice(0, 10);
+    const resolvedHour = hourSlot !== undefined ? hourSlot : now.getHours();
+    const resolvedSource =
+      source ||
+      (req.user.role === 'ORGANIZATION_ADMIN' || req.user.role === 'SUPER_ADMIN'
+        ? 'ADMIN_MANUAL'
+        : 'STAFF_CONSOLE');
+
     auditLog = await QueueUpdate.create({
       queueId: updatedQueue._id,
       serviceId: updatedQueue.serviceId,
@@ -221,19 +235,25 @@ const mutateQueue = async (req, res) => {
       estimatedWaitMin: estimate.minWaitMinutes,
       estimatedWaitMax: estimate.maxWaitMinutes,
       delayReason: updatedQueue.delayReason,
+      date: resolvedDate,
+      hourSlot: resolvedHour,
+      source: resolvedSource,
       updatedBy: req.user.id,
     });
   } catch (auditErr) {
     console.error('Failed to write QueueUpdate audit log:', auditErr);
   }
 
-  queueEvents.publishOfficeUpdate(updatedQueue.officeId, {
+  const eventData = {
     type: 'QUEUE_UPDATE',
     queueId: updatedQueue._id.toString(),
     serviceId: updatedQueue.serviceId.toString(),
     currentSize: updatedQueue.currentSize,
     estimate,
-  });
+    auditLog,
+  };
+  queueEvents.publishOfficeUpdate(updatedQueue.officeId, eventData);
+  emitQueueUpdated(updatedQueue.officeId, eventData);
 
   res.json({ queue: updatedQueue, estimate, auditLog });
 };
